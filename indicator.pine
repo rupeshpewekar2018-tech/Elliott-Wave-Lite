@@ -1,0 +1,1096 @@
+// This Pine Script™ code is subject to the terms of the Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0) https://creativecommons.org/licenses/by-nc-sa/4.0/
+// © UAlgo
+//@version=6
+indicator("Elliott Wave (Experimental) [UAlgo]", overlay=true, max_labels_count=500, max_lines_count=500, max_boxes_count=200)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// THEME
+// ═══════════════════════════════════════════════════════════════════════════════
+color C_BULL        = #00bbf9
+color C_BULL_LT     = #00f5d4
+color C_BEAR        = #9b5de5
+color C_BEAR_LT     = #f15bb5
+color C_CORR        = #6c757d
+color C_CORR_LT     = #adb5bd
+color C_FIB         = #fee440
+color C_TXT         = #ffffff
+color C_TXT_DIM     = #e0e0e0
+color C_DASH_BG     = #1a1a2e
+color C_DASH_BD     = #16213e
+color C_CONF_HI     = #00f5d4
+color C_CONF_MD     = #fee440
+color C_CONF_LO     = #f15bb5
+color C_NONE        = color.new(color.white, 100)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// INPUTS
+// ═══════════════════════════════════════════════════════════════════════════════
+string GRP_SW  = "── Swing Detection ──"
+int    i_pLen  = input.int(10, "Pivot Lookback",  minval=2, maxval=50, group=GRP_SW, tooltip="Bars left/right for pivot confirmation")
+float  i_minPc = input.float(0.3, "Min Swing %",  minval=0.05, step=0.1, group=GRP_SW, tooltip="Minimum % move for a valid swing")
+
+string GRP_DT  = "── Pattern Detection ──"
+bool   i_imp   = input.bool(true,  "Impulse (1-2-3-4-5)",     group=GRP_DT)
+bool   i_diag  = input.bool(true,  "Diagonal (Leading/Ending)", group=GRP_DT)
+bool   i_zz    = input.bool(true,  "Zigzag ABC (5-3-5)",       group=GRP_DT)
+bool   i_fl    = input.bool(true,  "Flat ABC (3-3-5)",          group=GRP_DT)
+bool   i_tri   = input.bool(true,  "Triangle ABCDE",            group=GRP_DT)
+bool   i_cmb   = input.bool(true,  "Combination WXY",           group=GRP_DT)
+bool   i_relax = input.bool(false, "Allow Minor W4 Overlap (non-academic)", group=GRP_DT, tooltip="Frost & Prechter: Wave 4 must never enter Wave 1 territory in cash markets. Enable only for leveraged/futures markets.")
+
+string GRP_DP  = "── Display ──"
+bool   i_sLbl  = input.bool(true,  "Wave Labels",           group=GRP_DP)
+bool   i_sLn   = input.bool(true,  "Wave Lines",            group=GRP_DP)
+bool   i_sFib  = input.bool(true,  "Fibonacci Projections", group=GRP_DP)
+bool   i_sDash = input.bool(true,  "Dashboard",             group=GRP_DP)
+bool   i_sChan = input.bool(false, "Wave Channel",          group=GRP_DP)
+
+string GRP_CL  = "── Colors ──"
+color  i_cBull = input.color(#00bbf9, "Bullish",    inline="c1", group=GRP_CL)
+color  i_cBear = input.color(#9b5de5, "Bearish",    inline="c1", group=GRP_CL)
+color  i_cCorr = input.color(#6c757d, "Corrective", inline="c2", group=GRP_CL)
+color  i_cFib  = input.color(#fee440, "Fibonacci",  inline="c2", group=GRP_CL)
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// TYPE DEFINITIONS
+// ═══════════════════════════════════════════════════════════════════════════════
+type WavePoint
+    int   idx
+    float price
+    int   bTime
+    bool  isHigh
+
+type Wave
+    WavePoint startPt
+    WavePoint endPt
+    string    lbl
+    float     fibRatio = 0.0
+
+type FibLevel
+    float  ratio
+    float  price
+    string desc
+
+type RuleResult
+    string ruleName
+    bool   passed
+    string detail
+
+type WavePattern
+    array<Wave>       waves
+    string            patternType
+    int               dir
+    float             confidence
+    bool              isValid
+    array<RuleResult> ruleResults
+    array<FibLevel>   projections
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// METHODS ON Wave
+// ═══════════════════════════════════════════════════════════════════════════════
+method priceLen(Wave this) =>
+    math.abs(this.endPt.price - this.startPt.price)
+
+method pctMove(Wave this) =>
+    this.startPt.price != 0 ? math.abs(this.endPt.price - this.startPt.price) / this.startPt.price * 100.0 : 0.0
+
+method barLen(Wave this) =>
+    math.abs(this.endPt.idx - this.startPt.idx)
+
+method slope(Wave this) =>
+    int bars = this.barLen()
+    bars > 0 ? this.priceLen() / float(bars) : 0.0
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// METHODS ON WavePattern
+// ═══════════════════════════════════════════════════════════════════════════════
+method waveCount(WavePattern this) =>
+    na(this.waves) ? 0 : this.waves.size()
+
+method lastWave(WavePattern this) =>
+    this.waves.size() > 0 ? this.waves.get(this.waves.size() - 1) : na
+
+method motiveColor(WavePattern this) =>
+    this.dir > 0 ? i_cBull : i_cBear
+
+method correctiveColor(WavePattern this) =>
+    i_cCorr
+
+method confColor(WavePattern this) =>
+    this.confidence >= 70 ? C_CONF_HI : this.confidence >= 40 ? C_CONF_MD : C_CONF_LO
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// FIBONACCI HELPERS
+// ═══════════════════════════════════════════════════════════════════════════════
+fibCloseness(float actual, array<float> ideals) =>
+    float minD = 999.0
+    for id in ideals
+        float d = math.abs(actual - id)
+        if d < minD
+            minD := d
+    math.max(0.0, 1.0 - minD / 0.35) * 100.0
+
+fibProjection(float basePrice, float waveLen, float ratio, int dir) =>
+    basePrice + float(dir) * waveLen * ratio
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ZIGZAG SWING DETECTION ENGINE
+// ═══════════════════════════════════════════════════════════════════════════════
+var swings      = array.new<WavePoint>()
+var int swDir   = 0
+var bool newSw  = false
+
+addSwing(WavePoint pt, int curDir) =>
+    bool added = false
+    int newDir = curDir
+    int sz = swings.size()
+    if sz == 0
+        swings.push(pt)
+        newDir := pt.isHigh ? 1 : -1
+        added := true
+    else
+        WavePoint last = swings.get(sz - 1)
+        bool sameType = (pt.isHigh and last.isHigh) or (not pt.isHigh and not last.isHigh)
+        if sameType
+            bool better = pt.isHigh ? pt.price > last.price : pt.price < last.price
+            if better
+                swings.set(sz - 1, pt)
+                added := true
+        else
+            float pctChg = last.price != 0 ? math.abs(pt.price - last.price) / last.price * 100.0 : 0.0
+            if pctChg >= i_minPc
+                swings.push(pt)
+                newDir := pt.isHigh ? 1 : -1
+                added := true
+                if swings.size() > 40
+                    swings.shift()
+    [added, newDir]
+
+float ph = ta.pivothigh(high, i_pLen, i_pLen)
+float pl = ta.pivotlow(low, i_pLen, i_pLen)
+
+newSw := false
+if not na(ph) and not na(pl)
+    if swDir <= 0
+        [wasAdded1, nd1] = addSwing(WavePoint.new(bar_index[i_pLen], ph, time[i_pLen], true), swDir)
+        if wasAdded1
+            swDir := nd1
+            newSw := true
+    else
+        [wasAdded2, nd2] = addSwing(WavePoint.new(bar_index[i_pLen], pl, time[i_pLen], false), swDir)
+        if wasAdded2
+            swDir := nd2
+            newSw := true
+else if not na(ph)
+    [wasAdded3, nd3] = addSwing(WavePoint.new(bar_index[i_pLen], ph, time[i_pLen], true), swDir)
+    if wasAdded3
+        swDir := nd3
+        newSw := true
+else if not na(pl)
+    [wasAdded4, nd4] = addSwing(WavePoint.new(bar_index[i_pLen], pl, time[i_pLen], false), swDir)
+    if wasAdded4
+        swDir := nd4
+        newSw := true
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// IMPULSE VALIDATOR  (Frost & Prechter Rules 1-6)
+// ═══════════════════════════════════════════════════════════════════════════════
+checkImpulse(array<WavePoint> pts, int si) =>
+    WavePattern res = WavePattern.new()
+    res.waves       := array.new<Wave>()
+    res.ruleResults := array.new<RuleResult>()
+    res.projections := array.new<FibLevel>()
+    res.patternType := "impulse"
+    res.isValid     := true
+    res.confidence  := 0.0
+
+    WavePoint p0 = pts.get(si)
+    WavePoint p1 = pts.get(si + 1)
+    WavePoint p2 = pts.get(si + 2)
+    WavePoint p3 = pts.get(si + 3)
+    WavePoint p4 = pts.get(si + 4)
+    WavePoint p5 = pts.get(si + 5)
+
+    bool validAlt = (not p0.isHigh and p1.isHigh and not p2.isHigh and p3.isHigh and not p4.isHigh and p5.isHigh) or (p0.isHigh and not p1.isHigh and p2.isHigh and not p3.isHigh and p4.isHigh and not p5.isHigh)
+    if not validAlt
+        res.isValid := false
+
+    int dir = p0.isHigh ? -1 : 1
+    res.dir := dir
+    float d = float(dir)
+
+    float pr0 = p0.price
+    float pr1 = p1.price
+    float pr2 = p2.price
+    float pr3 = p3.price
+    float pr4 = p4.price
+    float pr5 = p5.price
+
+    float w1 = math.abs(pr1 - pr0)
+    float w2 = math.abs(pr2 - pr1)
+    float w3 = math.abs(pr3 - pr2)
+    float w4 = math.abs(pr4 - pr3)
+    float w5 = math.abs(pr5 - pr4)
+
+    // Rule 1: Wave 2 < 100% of Wave 1
+    bool r1 = d * (pr2 - pr0) > 0
+    res.ruleResults.push(RuleResult.new("W2 < 100% W1", r1, r1 ? "OK" : "W2 retraces beyond W1 origin"))
+    if not r1
+        res.isValid := false
+
+    // Rule 2: Wave 3 not the shortest motive wave
+    bool r2 = not (w3 < w1 and w3 < w5)
+    res.ruleResults.push(RuleResult.new("W3 not shortest", r2, r2 ? "OK" : "W3 is shortest impulse wave"))
+    if not r2
+        res.isValid := false
+
+    // Rule 3: Wave 4 never enters Wave 1 price territory (Frost & Prechter inviolable rule)
+    bool noOverlap = d * (pr4 - pr1) >= 0
+    float olPct = noOverlap ? 0.0 : (w1 > 0 ? math.abs(pr4 - pr1) / w1 : 1.0)
+    bool r3 = i_relax ? (noOverlap or olPct <= 0.15) : noOverlap
+    res.ruleResults.push(RuleResult.new("W4 no W1 overlap", r3, noOverlap ? "OK" : r3 ? "Minor overlap (relaxed)" : "W4 overlaps W1"))
+    if not r3
+        res.isValid := false
+
+    // Rule 4: Wave 3 must move beyond end of Wave 1
+    bool r4 = d * (pr3 - pr1) > 0
+    res.ruleResults.push(RuleResult.new("W3 beyond W1", r4, r4 ? "OK" : "W3 does not exceed W1"))
+    if not r4
+        res.isValid := false
+
+    // Rule 5: Wave 5 progresses beyond Wave 3 (truncation is rare, per Frost & Prechter Ch.2)
+    bool w5Truncated = d * (pr5 - pr3) <= 0
+    bool r5 = not w5Truncated or w5 > w3 * 0.382
+    res.ruleResults.push(RuleResult.new("W5 progress", r5, w5Truncated ? "Truncated W5" : "OK"))
+    if not r5
+        res.isValid := false
+
+    // Rule 6: Wave 3 must subdivide as impulse (momentum proxy)
+    float w3slope = w3 / math.max(1.0, float(math.abs(p3.idx - p2.idx)))
+    float w1slope = w1 / math.max(1.0, float(math.abs(p1.idx - p0.idx)))
+    bool r6 = w3slope >= w1slope * 0.6
+    res.ruleResults.push(RuleResult.new("W3 impulse momentum", r6, r6 ? "OK" : "W3 lacks impulse character"))
+
+    // Fibonacci scoring
+    float w2Ret  = w1 > 0 ? w2 / w1 : 0.0
+    float w3Ext  = w1 > 0 ? w3 / w1 : 0.0
+    float w4Ret  = w3 > 0 ? w4 / w3 : 0.0
+    float w5Ext  = w3 > 0 ? w5 / w3 : 0.0
+    float w5Eq   = w1 > 0 ? w5 / w1 : 0.0
+
+    if res.isValid
+        float sc = 0.0
+        sc += fibCloseness(w2Ret, array.from(0.382, 0.5, 0.618, 0.786)) * 0.20
+        sc += fibCloseness(w3Ext, array.from(1.0, 1.618, 2.0, 2.618))  * 0.25
+        sc += fibCloseness(w4Ret, array.from(0.236, 0.382, 0.5))       * 0.20
+        sc += fibCloseness(w5Ext, array.from(0.618, 1.0, 1.618))       * 0.15
+        // Alternation guideline
+        bool w2deep    = w2Ret > 0.5
+        bool w4shallow = w4Ret < 0.5
+        if (w2deep and w4shallow) or (not w2deep and not w4shallow)
+            sc += 10.0
+        // Wave 5 equality guideline
+        sc += fibCloseness(w5Eq, array.from(0.618, 1.0, 1.618)) * 0.10
+        if not noOverlap
+            sc := math.max(sc - olPct * 20.0, 1.0)
+        res.confidence := math.max(math.min(sc, 100.0), 1.0)
+
+    // Build wave objects
+    res.waves.push(Wave.new(p0, p1, "1", w1 > 0 ? w3 / w1 : 0.0))
+    res.waves.push(Wave.new(p1, p2, "2", w2Ret))
+    res.waves.push(Wave.new(p2, p3, "3", w3Ext))
+    res.waves.push(Wave.new(p3, p4, "4", w4Ret))
+    res.waves.push(Wave.new(p4, p5, "5", w5Ext))
+    res
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// DIAGONAL VALIDATOR  (Leading/Ending, Contracting/Expanding)
+// ═══════════════════════════════════════════════════════════════════════════════
+checkDiagonal(array<WavePoint> pts, int si) =>
+    WavePattern res = WavePattern.new()
+    res.waves       := array.new<Wave>()
+    res.ruleResults := array.new<RuleResult>()
+    res.projections := array.new<FibLevel>()
+    res.patternType := "diagonal"
+    res.isValid     := true
+    res.confidence  := 0.0
+
+    WavePoint p0 = pts.get(si)
+    WavePoint p1 = pts.get(si + 1)
+    WavePoint p2 = pts.get(si + 2)
+    WavePoint p3 = pts.get(si + 3)
+    WavePoint p4 = pts.get(si + 4)
+    WavePoint p5 = pts.get(si + 5)
+
+    bool validAlt = (not p0.isHigh and p1.isHigh and not p2.isHigh and p3.isHigh and not p4.isHigh and p5.isHigh) or (p0.isHigh and not p1.isHigh and p2.isHigh and not p3.isHigh and p4.isHigh and not p5.isHigh)
+    if not validAlt
+        res.isValid := false
+
+    int dir = p0.isHigh ? -1 : 1
+    res.dir := dir
+    float d = float(dir)
+
+    float pr0 = p0.price
+    float pr1 = p1.price
+    float pr2 = p2.price
+    float pr3 = p3.price
+    float pr4 = p4.price
+    float pr5 = p5.price
+
+    float w1 = math.abs(pr1 - pr0)
+    float w2 = math.abs(pr2 - pr1)
+    float w3 = math.abs(pr3 - pr2)
+    float w4 = math.abs(pr4 - pr3)
+    float w5 = math.abs(pr5 - pr4)
+
+    // Rule 1: Wave 2 cannot retrace beyond Wave 1 origin
+    bool r1 = d * (pr2 - pr0) > 0
+    res.ruleResults.push(RuleResult.new("W2 < 100% W1", r1, r1 ? "OK" : "W2 beyond W1 origin"))
+    if not r1
+        res.isValid := false
+
+    // Rule 2: Wave 3 not shortest
+    bool r2 = not (w3 < w1 and w3 < w5)
+    res.ruleResults.push(RuleResult.new("W3 not shortest", r2, r2 ? "OK" : "W3 is shortest"))
+    if not r2
+        res.isValid := false
+
+    // Rule 3: Wave 4 MUST overlap Wave 1 territory (defining diagonal characteristic)
+    bool r3 = d * (pr4 - pr1) < 0
+    res.ruleResults.push(RuleResult.new("W4 overlaps W1", r3, r3 ? "OK" : "W4 does not overlap W1"))
+    if not r3
+        res.isValid := false
+
+    // Rule 4: Wave 4 does not move beyond Wave 2's end
+    bool r4 = d * (pr4 - pr2) >= 0
+    res.ruleResults.push(RuleResult.new("W4 within W2", r4, r4 ? "OK" : "W4 beyond W2"))
+    if not r4
+        res.isValid := false
+
+    // Rule 5: Wave 3 must extend beyond the end of Wave 1 (EWI Waveopedia)
+    bool r5 = d * (pr3 - pr1) > 0
+    res.ruleResults.push(RuleResult.new("W3 beyond W1", r5, r5 ? "OK" : "W3 does not exceed W1"))
+    if not r5
+        res.isValid := false
+
+    // Rule 6: Wave 5 must extend beyond the end of Wave 3 (no truncation in diagonals)
+    bool r6 = d * (pr5 - pr3) > 0
+    res.ruleResults.push(RuleResult.new("W5 beyond W3", r6, r6 ? "OK" : "W5 does not exceed W3"))
+    if not r6
+        res.isValid := false
+
+    // Determine contracting vs expanding
+    bool isContract = w3 <= w1 and w5 <= w3
+    bool isExpand   = w3 >= w1 and w5 >= w3
+
+    if isContract
+        bool rc = w4 <= w2
+        res.ruleResults.push(RuleResult.new("Contract W4<=W2", rc, rc ? "OK" : "Fail"))
+        if not rc
+            res.isValid := false
+        res.patternType := "diagonal_contracting"
+    else if isExpand
+        bool re = w4 >= w2
+        res.ruleResults.push(RuleResult.new("Expand W4>=W2", re, re ? "OK" : "Fail"))
+        if not re
+            res.isValid := false
+        res.patternType := "diagonal_expanding"
+    else
+        res.isValid := false
+        res.patternType := "diagonal"
+
+    if res.isValid
+        float w2Ret = w1 > 0 ? w2 / w1 : 0.0
+        float sc = 0.0
+        sc += fibCloseness(w2Ret, array.from(0.5, 0.618, 0.786)) * 0.4
+        sc += isContract ? 20.0 : 10.0
+        // Ending diagonal bonus: decreasing momentum
+        float s3 = w3 / math.max(1.0, float(math.abs(p3.idx - p2.idx)))
+        float s5 = w5 / math.max(1.0, float(math.abs(p5.idx - p4.idx)))
+        if isContract and s5 < s3
+            sc += 15.0
+        res.confidence := math.min(sc, 100.0)
+
+    res.waves.push(Wave.new(p0, p1, "1", 0.0))
+    res.waves.push(Wave.new(p1, p2, "2", w1 > 0 ? w2/w1 : 0.0))
+    res.waves.push(Wave.new(p2, p3, "3", w1 > 0 ? w3/w1 : 0.0))
+    res.waves.push(Wave.new(p3, p4, "4", w3 > 0 ? w4/w3 : 0.0))
+    res.waves.push(Wave.new(p4, p5, "5", w3 > 0 ? w5/w3 : 0.0))
+    res
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ZIGZAG ABC VALIDATOR  (5-3-5 structure)
+// ═══════════════════════════════════════════════════════════════════════════════
+checkZigzag(array<WavePoint> pts, int si) =>
+    WavePattern res = WavePattern.new()
+    res.waves       := array.new<Wave>()
+    res.ruleResults := array.new<RuleResult>()
+    res.projections := array.new<FibLevel>()
+    res.patternType := "zigzag"
+    res.isValid     := true
+    res.confidence  := 0.0
+
+    WavePoint p0 = pts.get(si)
+    WavePoint pA = pts.get(si + 1)
+    WavePoint pB = pts.get(si + 2)
+    WavePoint pC = pts.get(si + 3)
+
+    bool validAlt = (not p0.isHigh and pA.isHigh and not pB.isHigh and pC.isHigh) or (p0.isHigh and not pA.isHigh and pB.isHigh and not pC.isHigh)
+    if not validAlt
+        res.isValid := false
+
+    int dir = p0.isHigh ? -1 : 1
+    res.dir := dir
+    float d = float(dir)
+
+    float pr0 = p0.price
+    float prA = pA.price
+    float prB = pB.price
+    float prC = pC.price
+
+    float wA = math.abs(prA - pr0)
+    float wB = math.abs(prB - prA)
+    float wC = math.abs(prC - pB.price)
+
+    // Rule 1: Wave B cannot retrace more than 100% of Wave A
+    bool r1 = d * (prB - pr0) > 0
+    res.ruleResults.push(RuleResult.new("B < 100% A", r1, r1 ? "OK" : "B retraces beyond A origin"))
+    if not r1
+        res.isValid := false
+
+    // Rule 2: Wave A must be impulse-like (strong, sharp move)
+    float slopeA = wA / math.max(1.0, float(math.abs(pA.idx - p0.idx)))
+    float slopeB = wB / math.max(1.0, float(math.abs(pB.idx - pA.idx)))
+    bool r2 = slopeA >= slopeB * 0.5
+    res.ruleResults.push(RuleResult.new("A impulse character", r2, r2 ? "OK" : "A lacks impulse form"))
+
+    // Rule 3: Wave C must end beyond Wave A (Frost & Prechter: "C almost always ends beyond A")
+    bool cBeyondA = d * (prC - prA) > 0
+    res.ruleResults.push(RuleResult.new("C beyond A", cBeyondA, cBeyondA ? "OK" : "C fails to exceed A"))
+    if not cBeyondA
+        res.isValid := false
+
+    // Rule 4: B retracement within zigzag range (academic: 38-79%, extended to 30-99% for tolerance)
+    float bRet = wA > 0 ? wB / wA : 0.0
+    bool r4 = bRet >= 0.30 and bRet <= 0.99
+    res.ruleResults.push(RuleResult.new("B retrace 30-99%", r4, r4 ? "OK" : "B ratio outside zigzag range"))
+
+    // Fibonacci scoring
+    float cExt = wA > 0 ? wC / wA : 0.0
+
+    if res.isValid
+        float sc = 0.0
+        sc += fibCloseness(bRet, array.from(0.382, 0.5, 0.618, 0.786)) * 0.35
+        sc += fibCloseness(cExt, array.from(0.618, 1.0, 1.618))        * 0.35
+        // C = A equality bonus
+        sc += fibCloseness(cExt, array.from(1.0)) * 0.15
+        if cBeyondA
+            sc += 10.0
+        res.confidence := math.min(sc, 100.0)
+
+    res.waves.push(Wave.new(p0, pA, "A", 0.0))
+    res.waves.push(Wave.new(pA, pB, "B", bRet))
+    res.waves.push(Wave.new(pB, pC, "C", cExt))
+    res
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// FLAT ABC VALIDATOR  (3-3-5 structure: Regular, Expanded, Running)
+// ═══════════════════════════════════════════════════════════════════════════════
+checkFlat(array<WavePoint> pts, int si) =>
+    WavePattern res = WavePattern.new()
+    res.waves       := array.new<Wave>()
+    res.ruleResults := array.new<RuleResult>()
+    res.projections := array.new<FibLevel>()
+    res.patternType := "flat_regular"
+    res.isValid     := true
+    res.confidence  := 0.0
+
+    WavePoint p0 = pts.get(si)
+    WavePoint pA = pts.get(si + 1)
+    WavePoint pB = pts.get(si + 2)
+    WavePoint pC = pts.get(si + 3)
+
+    bool validAlt = (not p0.isHigh and pA.isHigh and not pB.isHigh and pC.isHigh) or (p0.isHigh and not pA.isHigh and pB.isHigh and not pC.isHigh)
+    if not validAlt
+        res.isValid := false
+
+    int dir = p0.isHigh ? -1 : 1
+    res.dir := dir
+    float d = float(dir)
+
+    float pr0 = p0.price
+    float prA = pA.price
+    float prB = pB.price
+    float prC = pC.price
+
+    float wA = math.abs(prA - pr0)
+    float wB = math.abs(prB - prA)
+    float wC = math.abs(prC - pB.price)
+
+    float bRet = wA > 0 ? wB / wA : 0.0
+    float cExt = wA > 0 ? wC / wA : 0.0
+
+    // Rule 1: Wave B must retrace at least 90% of Wave A (Frost & Prechter, EWI Waveopedia)
+    bool r1 = bRet >= 0.90
+    res.ruleResults.push(RuleResult.new("B >= 90% A", r1, r1 ? "OK" : "B retrace < 90%"))
+    if not r1
+        res.isValid := false
+
+    // Rule 2: Wave A is not a triangle (academic: Wave A in flat is always a corrective three)
+    float slopeA = wA / math.max(1.0, float(math.abs(pA.idx - p0.idx)))
+    bool r2 = slopeA > 0
+    res.ruleResults.push(RuleResult.new("A not triangle", r2, "OK"))
+
+    // Classify flat type per academic definitions
+    bool bBeyondOrigin = d * (prB - pr0) < 0
+    bool cBeyondA      = d * (prC - prA) > 0
+
+    if bBeyondOrigin
+        if cBeyondA
+            res.patternType := "flat_expanded"
+        else
+            res.patternType := "flat_running"
+    else
+        res.patternType := "flat_regular"
+
+    // Rule 3: For regular and expanded flats, C must end at or beyond A's end (EWI, ewotrader)
+    bool r3 = true
+    if res.patternType == "flat_regular" or res.patternType == "flat_expanded"
+        r3 := cBeyondA or (math.abs(prC - prA) / math.max(wA, 1.0) < 0.05)
+    res.ruleResults.push(RuleResult.new("C reaches/exceeds A", r3, r3 ? "OK" : "C fails to reach A end"))
+    if not r3
+        res.isValid := false
+
+    // Rule 4: Wave C must be motive (impulse or diagonal) - approximated by positive length
+    bool r4 = wC > 0
+    res.ruleResults.push(RuleResult.new("C is motive", r4, "OK"))
+
+    if res.isValid
+        float sc = 0.0
+        sc += fibCloseness(bRet, array.from(0.90, 1.0, 1.05, 1.236, 1.382)) * 0.35
+        sc += fibCloseness(cExt, array.from(1.0, 1.236, 1.618))              * 0.35
+        if res.patternType == "flat_expanded"
+            sc += 10.0
+        if res.patternType == "flat_running"
+            sc += 5.0
+        res.confidence := math.min(sc, 100.0)
+
+    res.waves.push(Wave.new(p0, pA, "A", 0.0))
+    res.waves.push(Wave.new(pA, pB, "B", bRet))
+    res.waves.push(Wave.new(pB, pC, "C", cExt))
+    res
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// TRIANGLE ABCDE VALIDATOR  (3-3-3-3-3 structure)
+// ═══════════════════════════════════════════════════════════════════════════════
+checkTriangle(array<WavePoint> pts, int si) =>
+    WavePattern res = WavePattern.new()
+    res.waves       := array.new<Wave>()
+    res.ruleResults := array.new<RuleResult>()
+    res.projections := array.new<FibLevel>()
+    res.patternType := "triangle_contracting"
+    res.isValid     := true
+    res.confidence  := 0.0
+
+    WavePoint p0 = pts.get(si)
+    WavePoint pA = pts.get(si + 1)
+    WavePoint pB = pts.get(si + 2)
+    WavePoint pC = pts.get(si + 3)
+    WavePoint pD = pts.get(si + 4)
+    WavePoint pE = pts.get(si + 5)
+
+    bool validAlt = (not p0.isHigh and pA.isHigh and not pB.isHigh and pC.isHigh and not pD.isHigh and pE.isHigh) or (p0.isHigh and not pA.isHigh and pB.isHigh and not pC.isHigh and pD.isHigh and not pE.isHigh)
+    if not validAlt
+        res.isValid := false
+
+    int dir = p0.isHigh ? -1 : 1
+    res.dir := dir
+    float d = float(dir)
+
+    float prA = pA.price
+    float prB = pB.price
+    float prC = pC.price
+    float prD = pD.price
+    float prE = pE.price
+
+    float wA = math.abs(prA - p0.price)
+    float wB = math.abs(prB - prA)
+    float wC = math.abs(prC - prB)
+    float wD = math.abs(prD - prC)
+    float wE = math.abs(prE - prD)
+
+    // Contracting triangle rules
+    // Rule 1: C does not pass beyond A
+    bool r1c = d * (prC - prA) <= 0
+    // Rule 2: D does not pass beyond B
+    bool r2c = d * (prD - prB) >= 0
+    // Rule 3: E does not pass beyond C
+    bool r3c = d * (prE - prC) <= 0
+    // Rule 4: Waves get progressively smaller
+    bool r4c = wC <= wA * 1.05 and wE <= wC * 1.05
+
+    // Expanding triangle rules
+    bool r1e = wB >= wA * 0.95
+    bool r2e = wC >= wB * 0.95
+    bool r3e = wD >= wC * 0.95
+
+    bool isContracting = r1c and r2c and r3c and r4c
+    bool isExpanding   = r1e and r2e and r3e
+
+    if isContracting
+        res.patternType := "triangle_contracting"
+        res.ruleResults.push(RuleResult.new("C within A", r1c, r1c ? "OK" : "C exceeds A"))
+        res.ruleResults.push(RuleResult.new("D within B", r2c, r2c ? "OK" : "D exceeds B"))
+        res.ruleResults.push(RuleResult.new("E within C", r3c, r3c ? "OK" : "E exceeds C"))
+        res.ruleResults.push(RuleResult.new("Converging", r4c, r4c ? "OK" : "Not converging"))
+    else if isExpanding
+        res.patternType := "triangle_expanding"
+        res.ruleResults.push(RuleResult.new("B >= A", r1e, r1e ? "OK" : "Fail"))
+        res.ruleResults.push(RuleResult.new("C >= B", r2e, r2e ? "OK" : "Fail"))
+        res.ruleResults.push(RuleResult.new("D >= C", r3e, r3e ? "OK" : "Fail"))
+    else
+        res.isValid := false
+
+    // Rule 5: All subwaves are corrective (zigzag-like, approximated by overlap)
+    bool overlapping = wB < wA * 1.8 and wC < wB * 1.8
+    res.ruleResults.push(RuleResult.new("Corrective subwaves", overlapping, overlapping ? "OK" : "Subwaves too impulsive"))
+    if not overlapping
+        res.isValid := false
+
+    if res.isValid
+        float sc = 0.0
+        float bRetA = wA > 0 ? wB / wA : 0.0
+        float cRetB = wB > 0 ? wC / wB : 0.0
+        sc += fibCloseness(bRetA, array.from(0.618, 0.786)) * 0.30
+        sc += fibCloseness(cRetB, array.from(0.618, 0.786)) * 0.30
+        sc += isContracting ? 20.0 : 10.0
+        res.confidence := math.min(sc, 100.0)
+
+    res.waves.push(Wave.new(p0, pA, "A", 0.0))
+    res.waves.push(Wave.new(pA, pB, "B", wA > 0 ? wB/wA : 0.0))
+    res.waves.push(Wave.new(pB, pC, "C", wB > 0 ? wC/wB : 0.0))
+    res.waves.push(Wave.new(pC, pD, "D", wC > 0 ? wD/wC : 0.0))
+    res.waves.push(Wave.new(pD, pE, "E", wD > 0 ? wE/wD : 0.0))
+    res
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// COMBINATION WXY VALIDATOR  (Double Three / Triple Three)
+// ═══════════════════════════════════════════════════════════════════════════════
+checkCombo(array<WavePoint> pts, int si) =>
+    WavePattern res = WavePattern.new()
+    res.waves       := array.new<Wave>()
+    res.ruleResults := array.new<RuleResult>()
+    res.projections := array.new<FibLevel>()
+    res.patternType := "combination_wxy"
+    res.isValid     := true
+    res.confidence  := 0.0
+
+    WavePoint p0 = pts.get(si)
+    WavePoint pW = pts.get(si + 1)
+    WavePoint pX = pts.get(si + 2)
+    WavePoint pY = pts.get(si + 3)
+
+    bool validAlt = (not p0.isHigh and pW.isHigh and not pX.isHigh and pY.isHigh) or (p0.isHigh and not pW.isHigh and pX.isHigh and not pY.isHigh)
+    if not validAlt
+        res.isValid := false
+
+    int dir = p0.isHigh ? -1 : 1
+    res.dir := dir
+    float d = float(dir)
+
+    float wW = math.abs(pW.price - p0.price)
+    float wX = math.abs(pX.price - pW.price)
+    float wY = math.abs(pY.price - pX.price)
+
+    float xRet = wW > 0 ? wX / wW : 0.0
+    float yExt = wW > 0 ? wY / wW : 0.0
+
+    // Rule 1: X wave retraces W but not beyond origin
+    bool r1 = d * (pX.price - p0.price) > 0
+    res.ruleResults.push(RuleResult.new("X < 100% W", r1, r1 ? "OK" : "X beyond W origin"))
+    if not r1
+        res.isValid := false
+
+    // Rule 2: W cannot be a triangle (Frost & Prechter / EWI Waveopedia)
+    // Triangles are range-bound; W as a single swing implies directional move, so always passes.
+    // We approximate: if W is very small relative to X, it may be triangle-like
+    bool r2 = wW >= wX * 0.30
+    res.ruleResults.push(RuleResult.new("W not triangle", r2, r2 ? "OK" : "W too small (triangle-like)"))
+    if not r2
+        res.isValid := false
+
+    // Rule 3: Sideways character - W and Y tend toward equality
+    bool r3 = yExt >= 0.5 and yExt <= 2.0
+    res.ruleResults.push(RuleResult.new("W-Y proportion", r3, r3 ? "OK" : "W-Y disproportionate"))
+    if not r3
+        res.isValid := false
+
+    // Rule 4: X wave is corrective (retracement range 38-100%)
+    bool r4 = xRet >= 0.30 and xRet <= 1.10
+    res.ruleResults.push(RuleResult.new("X corrective range", r4, r4 ? "OK" : "X ratio out of range"))
+
+    // Sideways range-bound check (combinations are horizontal per Frost & Prechter)
+    float overallRange = math.abs(pY.price - p0.price)
+    float maxSwing = math.max(wW, wY)
+    bool sideways = maxSwing > 0 ? overallRange / maxSwing < 1.5 : false
+    res.ruleResults.push(RuleResult.new("Sideways character", sideways, sideways ? "OK" : "Too directional"))
+
+    if res.isValid
+        float sc = 0.0
+        sc += fibCloseness(xRet, array.from(0.382, 0.5, 0.618, 0.786)) * 0.30
+        sc += fibCloseness(yExt, array.from(0.618, 1.0, 1.382))        * 0.30
+        if sideways
+            sc += 15.0
+        res.confidence := math.min(sc, 100.0)
+
+    res.waves.push(Wave.new(p0, pW, "W", 0.0))
+    res.waves.push(Wave.new(pW, pX, "X", xRet))
+    res.waves.push(Wave.new(pX, pY, "Y", yExt))
+    res
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// FIBONACCI PROJECTION ENGINE
+// ═══════════════════════════════════════════════════════════════════════════════
+method addProjections(WavePattern this) =>
+    if na(this.projections)
+        this.projections := array.new<FibLevel>()
+    int wc = this.waveCount()
+    if wc == 0
+        this
+    else
+        Wave lastW = this.waves.get(wc - 1)
+        float lastPrice = lastW.endPt.price
+        float refLen = lastW.priceLen()
+        int d = this.dir
+
+        if this.patternType == "impulse"
+            if wc >= 4
+                Wave w3 = this.waves.get(2)
+                Wave w1 = this.waves.get(0)
+                refLen := w3.priceLen()
+                // After impulse: correction targets (38.2%, 50%, 61.8% of full impulse)
+                float fullLen = math.abs(this.waves.get(4).endPt.price - this.waves.get(0).startPt.price)
+                float base = this.waves.get(4).endPt.price
+                this.projections.push(FibLevel.new(0.382, base - float(d) * fullLen * 0.382, "38.2% Ret"))
+                this.projections.push(FibLevel.new(0.500, base - float(d) * fullLen * 0.500, "50% Ret"))
+                this.projections.push(FibLevel.new(0.618, base - float(d) * fullLen * 0.618, "61.8% Ret"))
+        else if this.patternType == "zigzag" or this.patternType == "flat_regular" or this.patternType == "flat_expanded" or this.patternType == "flat_running"
+            if wc >= 2
+                Wave wA = this.waves.get(0)
+                float aLen = wA.priceLen()
+                float base = lastW.endPt.price
+                // After ABC: trend resumption targets
+                this.projections.push(FibLevel.new(1.000, base + float(d) * aLen * 1.000, "100% Ext"))
+                this.projections.push(FibLevel.new(1.618, base + float(d) * aLen * 1.618, "161.8% Ext"))
+        else if this.patternType == "triangle_contracting" or this.patternType == "triangle_expanding"
+            if wc >= 1
+                Wave wA = this.waves.get(0)
+                float aLen = wA.priceLen()
+                float base = lastW.endPt.price
+                // Post-triangle thrust
+                this.projections.push(FibLevel.new(1.000, base + float(d) * aLen * 1.000, "Thrust = A"))
+                this.projections.push(FibLevel.new(0.618, base + float(d) * aLen * 0.618, "61.8% A"))
+        this
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// PATTERN DETECTION ORCHESTRATOR  (two-pass: 5-wave priority, then 3-wave)
+// ═══════════════════════════════════════════════════════════════════════════════
+findAllPatterns() =>
+    array<WavePattern> results = array.new<WavePattern>()
+    int n = swings.size()
+    array<bool> used = array.new<bool>(n, false)
+
+    // PASS 1 — 5-wave patterns (impulse, diagonal, triangle) claim first
+    int p1 = 0
+    while p1 + 6 <= n
+        bool skip1 = false
+        for k1 = p1 to p1 + 4
+            if not skip1 and used.get(k1)
+                skip1 := true
+        if not skip1
+            bool f1 = false
+            if not f1 and i_imp
+                WavePattern pImp = checkImpulse(swings, p1)
+                if pImp.isValid
+                    results.push(pImp)
+                    for m1 = p1 to p1 + 4
+                        used.set(m1, true)
+                    f1 := true
+            if not f1 and i_diag
+                WavePattern pDiag = checkDiagonal(swings, p1)
+                if pDiag.isValid
+                    results.push(pDiag)
+                    for m2 = p1 to p1 + 4
+                        used.set(m2, true)
+                    f1 := true
+            if not f1 and i_tri
+                WavePattern pTri = checkTriangle(swings, p1)
+                if pTri.isValid
+                    results.push(pTri)
+                    for m3 = p1 to p1 + 4
+                        used.set(m3, true)
+                    f1 := true
+        p1 += 1
+
+    // PASS 2 — 3-wave patterns fill the remaining gaps
+    int p2 = 0
+    while p2 + 4 <= n
+        bool skip2 = false
+        for k2 = p2 to p2 + 2
+            if not skip2 and used.get(k2)
+                skip2 := true
+        if not skip2
+            bool f2 = false
+            if not f2 and i_zz
+                WavePattern pZz = checkZigzag(swings, p2)
+                if pZz.isValid
+                    results.push(pZz)
+                    for m4 = p2 to p2 + 2
+                        used.set(m4, true)
+                    f2 := true
+            if not f2 and i_fl
+                WavePattern pFl = checkFlat(swings, p2)
+                if pFl.isValid
+                    results.push(pFl)
+                    for m5 = p2 to p2 + 2
+                        used.set(m5, true)
+                    f2 := true
+            if not f2 and i_cmb
+                WavePattern pCmb = checkCombo(swings, p2)
+                if pCmb.isValid
+                    results.push(pCmb)
+                    for m6 = p2 to p2 + 2
+                        used.set(m6, true)
+                    f2 := true
+        p2 += 1
+
+    // Fibonacci projections on the latest pattern (highest start bar index)
+    int rSz = results.size()
+    if rSz > 0
+        int latIdx = -1
+        int latRi = 0
+        for ri = 0 to rSz - 1
+            WavePattern rp = results.get(ri)
+            if rp.waves.size() > 0
+                int startI = rp.waves.get(0).startPt.idx
+                if startI > latIdx
+                    latIdx := startI
+                    latRi := ri
+        results.get(latRi).addProjections()
+
+    results
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// DRAWING STORAGE
+// ═══════════════════════════════════════════════════════════════════════════════
+var dLines  = array.new<line>()
+var dLabels = array.new<label>()
+var dBoxes  = array.new<box>()
+
+cleanDrawings() =>
+    while dLines.size() > 0
+        line.delete(dLines.pop())
+    while dLabels.size() > 0
+        label.delete(dLabels.pop())
+    while dBoxes.size() > 0
+        box.delete(dBoxes.pop())
+    true
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// VISUAL RENDERING
+// ═══════════════════════════════════════════════════════════════════════════════
+method render(WavePattern this) =>
+    if na(this) or this.waveCount() == 0
+        this
+    else
+        int wc = this.waveCount()
+        bool isMotive = (this.patternType == "impulse" or str.contains(this.patternType, "diagonal"))
+        color motCol = this.dir > 0 ? i_cBull : i_cBear
+        color motColLt = this.dir > 0 ? C_BULL_LT : C_BEAR_LT
+        color corrCol = i_cCorr
+
+        for i = 0 to wc - 1
+            Wave w = this.waves.get(i)
+            bool isMotiveWave = false
+            if isMotive
+                isMotiveWave := (w.lbl == "1" or w.lbl == "3" or w.lbl == "5")
+            else
+                isMotiveWave := (w.lbl == "A" or w.lbl == "C" or w.lbl == "W" or w.lbl == "Y")
+
+            color lineCol = isMotiveWave ? motCol : corrCol
+            int lineW = isMotiveWave ? 3 : 2
+            bool isDev = i == wc - 1 and w.endPt.idx == bar_index
+
+            if i_sLn
+                line ln = line.new(w.startPt.idx, w.startPt.price, w.endPt.idx, w.endPt.price, xloc.bar_index, extend.none, lineCol, isDev ? line.style_dashed : line.style_solid, lineW)
+                dLines.push(ln)
+
+            if i_sLbl
+                color lblBg = isMotiveWave ? color.new(motCol, 30) : color.new(corrCol, 40)
+                color lblTxt = isMotiveWave ? C_TXT : C_TXT_DIM
+                string lblStr = w.lbl
+                if isDev
+                    lblStr += "?"
+
+                label lb = na
+                if w.endPt.isHigh
+                    lb := label.new(w.endPt.idx, w.endPt.price, lblStr, xloc.bar_index, yloc.abovebar, lblBg, label.style_label_down, lblTxt, size.small)
+                else
+                    lb := label.new(w.endPt.idx, w.endPt.price, lblStr, xloc.bar_index, yloc.belowbar, lblBg, label.style_label_up, lblTxt, size.small)
+                if not na(lb)
+                    dLabels.push(lb)
+
+        // Wave channel for impulse patterns
+        if i_sChan and isMotive and wc >= 5
+            Wave w2 = this.waves.get(1)
+            Wave w4 = this.waves.get(3)
+            line ch = line.new(w2.endPt.idx, w2.endPt.price, w4.endPt.idx, w4.endPt.price, xloc.bar_index, extend.right, color.new(motColLt, 60), line.style_dotted, 1)
+            dLines.push(ch)
+
+            // Parallel through wave 3
+            Wave w3 = this.waves.get(2)
+            float slope = 0.0
+            int dxCh = w4.endPt.idx - w2.endPt.idx
+            if dxCh != 0
+                slope := (w4.endPt.price - w2.endPt.price) / float(dxCh)
+            float parPrice = w3.endPt.price
+            int parIdx = w3.endPt.idx
+            float parEnd = parPrice + slope * float(bar_index - parIdx)
+            line ch2 = line.new(parIdx, parPrice, bar_index, parEnd, xloc.bar_index, extend.right, color.new(motColLt, 60), line.style_dotted, 1)
+            dLines.push(ch2)
+
+        // Fibonacci projection levels
+        if i_sFib and not na(this.projections)
+            for fib in this.projections
+                line fl = line.new(bar_index - 1, fib.price, bar_index + 20, fib.price, xloc.bar_index, extend.none, color.new(i_cFib, 30), line.style_dashed, 1)
+                dLines.push(fl)
+                label flbl = label.new(bar_index + 21, fib.price, fib.desc + " (" + str.tostring(fib.price, format.mintick) + ")", xloc.bar_index, yloc.price, color.new(i_cFib, 70), label.style_label_left, color.new(i_cFib, 0), size.tiny)
+                dLabels.push(flbl)
+
+        this
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// DASHBOARD TABLE
+// ═══════════════════════════════════════════════════════════════════════════════
+var table dash = table.new(position.top_right, 2, 9, C_DASH_BG, C_DASH_BD, 1, C_DASH_BD, 1)
+
+patternDisplayName(string pType) =>
+    switch pType
+        "impulse"              => "Impulse (12345)"
+        "diagonal_contracting" => "Diagonal Contracting"
+        "diagonal_expanding"   => "Diagonal Expanding"
+        "diagonal"             => "Diagonal"
+        "zigzag"               => "Zigzag (ABC)"
+        "flat_regular"         => "Flat Regular (ABC)"
+        "flat_expanded"        => "Flat Expanded (ABC)"
+        "flat_running"         => "Flat Running (ABC)"
+        "triangle_contracting" => "Triangle Contracting"
+        "triangle_expanding"   => "Triangle Expanding"
+        "combination_wxy"      => "Combination (WXY)"
+        => "Unknown"
+
+renderDashboard(WavePattern patt, int patternCount) =>
+    if not i_sDash
+        table.delete(dash)
+    else
+        table.cell(dash, 0, 0, "Elliott Wave (Expo)",  text_color=C_TXT,     text_size=size.small, bgcolor=color.new(C_DASH_BD, 0), text_halign=text.align_left)
+
+        if na(patt)
+            table.cell(dash, 0, 1, "Pattern",      text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 1, "Scanning...",   text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+            table.cell(dash, 0, 2, "Patterns Found", text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 2, str.tostring(patternCount), text_color=C_TXT, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+            table.cell(dash, 0, 3, "Swings",        text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 3, str.tostring(swings.size()), text_color=C_TXT, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+            for r = 4 to 8
+                table.cell(dash, 0, r, "", bgcolor=C_DASH_BG)
+                table.cell(dash, 1, r, "", bgcolor=C_DASH_BG)
+        else
+            string dirStr = patt.dir > 0 ? "Bullish" : "Bearish"
+            color dirCol = patt.dir > 0 ? C_BULL_LT : C_BEAR_LT
+
+            table.cell(dash, 0, 1, "Latest Pattern", text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 1, patternDisplayName(patt.patternType), text_color=C_TXT, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+
+            table.cell(dash, 0, 2, "Direction",      text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 2, dirStr,           text_color=dirCol,    text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+
+            table.cell(dash, 0, 3, "Confidence",     text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 3, str.tostring(patt.confidence, "#.#") + "%", text_color=patt.confColor(), text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+
+            string curWave = ""
+            if patt.waveCount() > 0
+                Wave lw = patt.lastWave()
+                if not na(lw)
+                    curWave := "Wave " + lw.lbl
+            table.cell(dash, 0, 4, "Active Wave",   text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 4, curWave,          text_color=C_TXT,     text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+
+            int passed = 0
+            int total = 0
+            if not na(patt.ruleResults)
+                total := patt.ruleResults.size()
+                for rl in patt.ruleResults
+                    if rl.passed
+                        passed += 1
+            string ruleStr = str.tostring(passed) + "/" + str.tostring(total)
+            table.cell(dash, 0, 5, "Rules",          text_color=C_TXT_DIM,                      text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 5, ruleStr,           text_color=passed == total ? C_CONF_HI : C_CONF_LO, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+
+            string targStr = "—"
+            if not na(patt.projections) and patt.projections.size() > 0
+                FibLevel firstFib = patt.projections.get(0)
+                targStr := str.tostring(firstFib.price, format.mintick)
+            table.cell(dash, 0, 6, "Next Target",   text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 6, targStr,          text_color=C_FIB,     text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+
+            table.cell(dash, 0, 7, "Patterns Found", text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 7, str.tostring(patternCount), text_color=C_TXT, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+
+            table.cell(dash, 0, 8, "Swings",         text_color=C_TXT_DIM, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_left)
+            table.cell(dash, 1, 8, str.tostring(swings.size()), text_color=C_TXT, text_size=size.tiny, bgcolor=C_DASH_BG, text_halign=text.align_right)
+    true
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// MAIN EXECUTION
+// ═══════════════════════════════════════════════════════════════════════════════
+if barstate.islast
+    cleanDrawings()
+
+    array<WavePattern> allPatterns = findAllPatterns()
+    int pCount = allPatterns.size()
+
+    // Render EVERY detected pattern at full opacity
+    if pCount > 0
+        for patt in allPatterns
+            patt.render()
+
+    // Find the latest pattern (highest start bar index) for the dashboard
+    WavePattern latestPatt = na
+    if pCount > 0
+        int latIdx = -1
+        for dp in allPatterns
+            if dp.waves.size() > 0
+                int si = dp.waves.get(0).startPt.idx
+                if si > latIdx
+                    latIdx := si
+                    latestPatt := dp
+
+    // Developing line from last confirmed swing to current price
+    if swings.size() > 0
+        WavePoint lastSw = swings.get(swings.size() - 1)
+        if lastSw.idx != bar_index
+            color devCol = lastSw.isHigh ? color.new(i_cBear, 40) : color.new(i_cBull, 40)
+            float devPrice = lastSw.isHigh ? low : high
+            line devLn = line.new(lastSw.idx, lastSw.price, bar_index, devPrice, xloc.bar_index, extend.none, devCol, line.style_dashed, 2)
+            dLines.push(devLn)
+
+    renderDashboard(latestPatt, pCount)
+
+    // Zigzag swing structure as background reference
+    if swings.size() > 1
+        for i = 0 to swings.size() - 2
+            WavePoint s1 = swings.get(i)
+            WavePoint s2 = swings.get(i + 1)
+            line zl = line.new(s1.idx, s1.price, s2.idx, s2.price, xloc.bar_index, extend.none, color.new(C_CORR_LT, 70), line.style_dotted, 1)
+            dLines.push(zl)
